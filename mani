@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+import os
+import logging
+import sqlite3
+import json
+import random
+import string
+from datetime import datetime, timedelta
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
+from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
+from telegram.constants import ParseMode
+
+# ========== تنظیمات ربات ==========
+BOT_TOKEN = "8490352036:AAFLeA0xkdAaCY6QpKY2K8caXIkZk6XsuGM"
+ADMIN_ID = 7715973828  # آیدی عددی خودت رو بعداً ست کن (از @userinfobot بگیر)
+APP_URL = "https://your-domain.com"  # این رو بعداً با آدرس اصلی عوض کن
+
+# ========== راه‌اندازی دیتابیس ==========
+def init_db():
+    conn = sqlite3.connect('vpn_shop.db')
+    c = conn.cursor()
+    
+    # جدول کاربران
+    c.execute('''CREATE TABLE IF NOT EXISTS users (
+        user_id INTEGER PRIMARY KEY,
+        username TEXT,
+        first_name TEXT,
+        plan TEXT,
+        expiry_date TEXT,
+        is_active INTEGER DEFAULT 0,
+        created_at TEXT
+    )''')
+    
+    # جدول پلن‌ها
+    c.execute('''CREATE TABLE IF NOT EXISTS plans (
+        id TEXT PRIMARY KEY,
+        name TEXT,
+        price INTEGER,
+        days INTEGER,
+        description TEXT
+    )''')
+    
+    # جدول تراکنش‌ها
+    c.execute('''CREATE TABLE IF NOT EXISTS transactions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER,
+        plan_id TEXT,
+        amount INTEGER,
+        status TEXT DEFAULT 'pending',
+        tx_hash TEXT,
+        created_at TEXT
+    )''')
+    
+    # افزودن پلن‌های پیش‌فرض
+    plans = [
+        ('1m', '📦 1 ماهه', 49000, 30, 'مناسب برای تست'),
+        ('3m', '📦 3 ماهه', 119000, 90, 'اقتصادی'),
+        ('6m', '📦 6 ماهه', 199000, 180, 'نیم‌سال'),
+        ('12m', '📦 12 ماهه', 349000, 365, 'سرمایه‌گذاری')
+    ]
+    
+    for plan in plans:
+        c.execute("INSERT OR IGNORE INTO plans (id, name, price, days, description) VALUES (?, ?, ?, ?, ?)", plan)
+    
+    conn.commit()
+    conn.close()
+    print("✅ دیتابیس راه‌اندازی شد")
+
+# ========== دستور استارت ==========
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    user_id = user.id
+    
+    # ثبت کاربر در دیتابیس
+    conn = sqlite3.connect('vpn_shop.db')
+    c = conn.cursor()
+    c.execute("INSERT OR IGNORE INTO users (user_id, username, first_name, created_at) VALUES (?, ?, ?, ?)",
+              (user_id, user.username, user.first_name, datetime.now().isoformat()))
+    conn.commit()
+    conn.close()
+    
+    # دکمه باز کردن فروشگاه (Mini App)
+    keyboard = [[
+        InlineKeyboardButton(
+            "🛒 باز کردن فروشگاه", 
+            web_app=WebAppInfo(url=f"{APP_URL}/app?user_id={user_id}")
+        )
+    ]]
+    
+    keyboard.append([InlineKeyboardButton("📊 وضعیت اشتراک", callback_data="status")])
+    keyboard.append([InlineKeyboardButton("📞 پشتیبانی", callback_data="support")])
+    
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    
+    await update.message.reply_text(
+        "🌟 **به فروشگاه VPN خوش آمدید!** 🌟\n\n"
+        "✅ فروشگاه کاملاً داخل تلگرام باز میشه\n"
+        "✅ خرید با پرداخت آنلاین و خودکار\n"
+        "✅ فعال‌سازی فوری پس از پرداخت\n"
+        "✅ پشتیبانی ۲۴ ساعته\n\n"
+        "🔽 **روی دکمه زیر کلیک کن تا فروشگاه باز بشه:**",
+        reply_markup=reply_markup,
+        parse_mode=ParseMode.MARKDOWN
+    )
+
+# ========== وضعیت اشتراک ==========
+async def check_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    
+    user_id = query.from_user.id
+    
+    conn = sqlite3.connect('vpn_shop.db')
+    c = conn.cursor()
+    c.execute("SELECT plan, expiry_date, is_active FROM users WHERE user_id = ?", (user_id,))
+    result = c.fetchone()
+    conn.close()
+    
+    if not result or not result[2]:
+        text = "❌ **شما اشتراک فعالی ندارید**\n\nاز دکمه زیر برای خرید استفاده کنید:"
+        keyboard = [[InlineKeyboardButton("🛒 خرید اشتراک", web_app=WebAppInfo(url=f"{APP_URL}/app?user_id={user_id}"))]]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+        await query.edit_message_text(text, reply_markup=reply_markup, parse_mode=ParseMode.MARKDOWN)
+        return
+    
+    expiry = datetime.fromisoformat(result[1])
+    if expiry > datetime.now():
+        days_left = (expiry - datetime.now()).days
+        text = f"✅ **اشتراک شما فعال است**\n\n📦 پلن: {result[0]}\n⏳ روزهای باقیمانده: {days_left}\n📅 تاریخ انقضا: {result[1]}"
+    else:
+        text = "⏰ **اشتراک شما منقضی شده است**\n\nلطفاً اشتراک خود را تمدید کنید:"
+    
+    keyboard = [[InlineKeyboardButton("🛒 خرید / تمدید", web_app=WebAppInfo(url=f"{APP_URL}/app?user_id={user_id}"))]]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    await query.edit_message_text(text, reply_markup=reply_markup, parse_mode=ParseMode.MARKDOWN)
+
+# ========== پشتیبانی ==========
+async def support(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    
+    text = "📞 **پشتیبانی**\n\nبرای ارتباط با پشتیبانی از راه‌های زیر استفاده کنید:\n\n"
+    text += "👤 ادمین: @MSS_CONFIG_bot\n"
+    text += "📧 ایمیل: support@vpnshop.com\n\n"
+    text += "⏰ ساعات پاسخگویی: ۹ صبح تا ۱۲ شب"
+    
+    keyboard = [[InlineKeyboardButton("🔙 بازگشت", callback_data="back")]]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    await query.edit_message_text(text, reply_markup=reply_markup, parse_mode=ParseMode.MARKDOWN)
+
+async def back_to_main(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    await start(update, context)
+
+# ========== تابع فعال‌سازی دستی (برای ادمین) ==========
+async def activate(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        await update.message.reply_text("⛔ دسترسی غیرمجاز!")
+        return
+    
+    try:
+        args = context.args
+        user_id = int(args[0])
+        plan_id = args[1] if len(args) > 1 else '1m'
+        
+        # دریافت تعداد روزهای پلن
+        conn = sqlite3.connect('vpn_shop.db')
+        c = conn.cursor()
+        c.execute("SELECT days FROM plans WHERE id = ?", (plan_id,))
+        days = c.fetchone()[0]
+        
+        expiry_date = (datetime.now() + timedelta(days=days)).isoformat()
+        c.execute("UPDATE users SET plan = ?, expiry_date = ?, is_active = 1 WHERE user_id = ?",
+                  (plan_id, expiry_date, user_id))
+        conn.commit()
+        conn.close()
+        
+        await update.message.reply_text(f"✅ اشتراک کاربر {user_id} با پلن {plan_id} فعال شد.\nتاریخ انقضا: {expiry_date}")
+        
+        # پیام به کاربر
+        await context.bot.send_message(
+            chat_id=user_id,
+            text=f"🎉 **اشتراک شما فعال شد!**\n\n📦 پلن: {plan_id}\n📅 تاریخ انقضا: {expiry_date}\n\n🌐 لینک کانفیگ: https://example.com/config\n\nاز اعتماد شما سپاسگزاریم!",
+            parse_mode=ParseMode.MARKDOWN
+        )
+    except Exception as e:
+        await update.message.reply_text(f"❌ خطا: {e}\n\nاستفاده: /activate [user_id] [plan_id]")
+
+# ========== آمار فروش ==========
+async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        await update.message.reply_text("⛔ دسترسی غیرمجاز!")
+        return
+    
+    conn = sqlite3.connect('vpn_shop.db')
+    c = conn.cursor()
+    
+    c.execute("SELECT COUNT(*) FROM users")
+    total_users = c.fetchone()[0]
+    
+    c.execute("SELECT COUNT(*) FROM users WHERE is_active = 1 AND expiry_date > ?", (datetime.now().isoformat(),))
+    active_users = c.fetchone()[0]
+    
+    c.execute("SELECT SUM(amount) FROM transactions WHERE status = 'completed'")
+    total_sales = c.fetchone()[0] or 0
+    
+    c.execute("SELECT COUNT(*) FROM transactions WHERE status = 'pending'")
+    pending_tx = c.fetchone()[0]
+    
+    conn.close()
+    
+    text = f"📊 **آمار فروشگاه**\n\n"
+    text += f"👥 کل کاربران: {total_users}\n"
+    text += f"✅ کاربران فعال: {active_users}\n"
+    text += f"💰 مجموع فروش: {total_sales:,} تومان\n"
+    text += f"⏳ تراکنش‌های در انتظار: {pending_tx}\n"
+    
+    await update.message.reply_text(text, parse_mode=ParseMode.MARKDOWN)
+
+# ========== ارسال همگانی ==========
+async def broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        await update.message.reply_text("⛔ دسترسی غیرمجاز!")
+        return
+    
+    message = ' '.join(context.args)
+    if not message:
+        await update.message.reply_text("❌ لطفاً پیام را وارد کنید.\nاستفاده: /broadcast [متن]")
+        return
+    
+    conn = sqlite3.connect('vpn_shop.db')
+    c = conn.cursor()
+    c.execute("SELECT user_id FROM users")
+    users = c.fetchall()
+    conn.close()
+    
+    success = 0
+    fail = 0
+    
+    await update.message.reply_text(f"📤 در حال ارسال به {len(users)} کاربر...")
+    
+    for user in users:
+        try:
+            await context.bot.send_message(chat_id=user[0], text=message, parse_mode=ParseMode.MARKDOWN)
+            success += 1
+        except:
+            fail += 1
+    
+    await update.message.reply_text(f"✅ ارسال شد:\nموفق: {success}\nناموفق: {fail}")
+
+# ========== تابع اصلی ==========
+def main():
+    init_db()
+    
+    app = Application.builder().token(BOT_TOKEN).build()
+    
+    # دستورات
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("activate", activate))
+    app.add_handler(CommandHandler("stats", stats))
+    app.add_handler(CommandHandler("broadcast", broadcast))
+    
+    # دکمه‌های شیشه‌ای
+    app.add_handler(CallbackQueryHandler(check_status, pattern="status"))
+    app.add_handler(CallbackQueryHandler(support, pattern="support"))
+    app.add_handler(CallbackQueryHandler(back_to_main, pattern="back"))
+    
+    print("🚀 ربات @MSS_CONFIG_bot روشن شد!")
+    print("📍 منتظر پیام‌های کاربران...")
+    
+    app.run_polling()
+
+if __name__ == "__main__":
+    main()
